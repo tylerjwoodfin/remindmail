@@ -430,16 +430,17 @@ class QueryManager:
                 ReminderConfirmation(reminder).run()
             except KeyboardInterrupt:
                 sys.exit(0)
-        else:
-            print_formatted_text(HTML("<ansigreen><b>Done.</b></ansigreen>"))
 
         # 'canceled' placed by ReminderConfirmation if canceled
         if reminder.canceled:
             return reminder
 
         if reminder.key == ReminderKeyType.NOW:
-            reminder.send_email()
+            # Cabinet prints "Email sent." itself; don't echo the title too
+            reminder.send_email(log_quietly=True)
         else:
             reminder.write_to_file()
+            if save:
+                print_formatted_text(HTML("<ansigreen><b>Done.</b></ansigreen>"))
 
         return reminder
