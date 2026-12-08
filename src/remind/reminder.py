@@ -390,12 +390,15 @@ class Reminder:
 
         return self.send_email(is_quiet=is_quiet)
 
-    def send_email(self, is_quiet: bool = False) -> bool:
+    def send_email(self, is_quiet: bool = False, log_quietly: bool = False) -> bool:
         """
         Sends the reminder as an email using Cabinet's `Mail()` module
 
         Args:
             is_quiet (bool, optional): whether to print cabinet log.
+            Defaults to False.
+            log_quietly (bool, optional): log the title without printing it,
+            while still printing Cabinet's "Email sent." confirmation.
             Defaults to False.
 
         Returns:
@@ -413,7 +416,10 @@ class Reminder:
         email_title = f"{subject_prefix}{email_icons} {self.title}"
 
         self.cabinet.log(
-            self.title, level="info", tags=["reminders"], is_quiet=is_quiet
+            self.title,
+            level="info",
+            tags=["reminders"],
+            is_quiet=is_quiet or log_quietly,
         )
 
         # Use custom email if specified, otherwise use default
