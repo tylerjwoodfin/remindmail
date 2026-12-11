@@ -12,9 +12,8 @@ Reminders titled only "test" are left out.
 """
 
 import email
+import hashlib
 import imaplib
-import json
-import os
 import statistics
 from collections import Counter
 from dataclasses import dataclass
@@ -29,7 +28,9 @@ from rich.table import Table
 
 DEFAULT_DAYS = 14
 DEFAULT_SUBJECT_PREFIX = "📌 "
-DEFAULT_STATS_FILE = "~/.local/share/remindmail/stats.json"
+# Where synced data is kept in Cabinet, apart from the `remindmail → stats` settings.
+STORE_KEY = ("remindmail", "stats_data")
+MONTHS_SHOWN = 12
 # The first sync reads the whole mailbox.
 EARLIEST = date(1970, 1, 1)
 # Icons that Reminder.send_email() puts between the prefix and the title.
@@ -169,6 +170,14 @@ def fetch_reminders(
     return found
 
 
+def store_key(message_id: str) -> str:
+    """
+    The key a reminder is stored under. Message-IDs contain dots, which MongoDB
+    (behind Cabinet) doesn't allow in field names, so a short hash is used.
+    """
+    return hashlib.sha256(message_id.encode("utf-8")).hexdigest()[:20]
+
+
 def update_store(
     store: dict, reminders: Iterable[MailboxReminder], now: datetime
 ) -> dict:
@@ -185,7 +194,8 @@ def update_store(
         entry["in_inbox"] = False
 
     for item in reminders:
-        entry = tracked.get(item.message_id)
+        key = store_key(item.message_id)
+        entry = tracked.get(key)
         if entry is None:
             entry = {
                 "title": item.title,
@@ -196,7 +206,7 @@ def update_store(
                 "tracked_before_archive": bool(last_sync_at and item.sent_at >= last_sync_at),
                 "in_inbox": False,
             }
-            tracked[item.message_id] = entry
+            tracked[key] = entry
         if item.is_archived:
             if not entry["archived_at"]:
                 entry["archived_at"] = now.isoformat()
@@ -319,6 +329,18 @@ class Insights:
     oldest_open: Optional[Tuple[str, int]]  # (title, days old)
 
 
+def _recent_months(today: date, first_day: date) -> List[str]:
+    """The last MONTHS_SHOWN months (YYYY-MM) up to today's, none before first_day's."""
+    year, month = today.year, today.month
+    months = []
+    for _ in range(MONTHS_SHOWN):
+        if (year, month) < (first_day.year, first_day.month):
+            break
+        months.append(f"{year:04d}-{month:02d}")
+        year, month = (year, month - 1) if month > 1 else (year - 1, 12)
+    return list(reversed(months))
+
+
 def _format_delay(delay: timedelta) -> str:
     minutes = round(delay.total_seconds() / 60)
     if minutes < 60:
@@ -342,7 +364,10 @@ def insights(store: dict, today: date, tz: Optional[ZoneInfo] = None) -> Optiona
     by_month: Dict[str, List[str]] = {}
     for day, result in zip(sent_days, results):
         by_month.setdefault(day.strftime("%Y-%m"), []).append(result)
-    months = [(m, len(r), _rate(r)) for m, r in sorted(by_month.items())]
+    months = [
+        (m, len(by_month.get(m, [])), _rate(by_month.get(m, [])))
+        for m in _recent_months(today, first_day)
+    ]
 
     weekday_count = Counter((first_day + timedelta(days=i)).weekday() for i in range(span))
     by_weekday: Dict[int, List[str]] = {}
@@ -475,7 +500,7 @@ def render(console: Console, days: List[DayStats], today: Optional[date] = None)
 
 def render_insights(console: Console, data: Insights) -> None:
     """Prints the longer-term stats."""
-    months = Table(title="By month")
+    months = Table(title=f"By month (last {MONTHS_SHOWN})")
     months.add_column("Month")
     months.add_column("Sent", justify="right")
     months.add_column("Same day", justify="right")
@@ -556,24 +581,13 @@ class ReminderStats:
     def _setting(self, key: str):
         return self.cabinet.get("remindmail", "stats", key)
 
-    def _store_path(self) -> str:
-        path = self._setting("file") or DEFAULT_STATS_FILE
-        return os.path.expanduser(os.path.expandvars(path))
-
     def _load_store(self) -> dict:
-        try:
-            with open(self._store_path(), encoding="utf-8") as file:
-                return json.load(file)
-        except FileNotFoundError:
-            return {}
+        # Read fresh, since a scheduled sync may have written since Cabinet cached it.
+        store = self.cabinet.get(*STORE_KEY, force_cache_update=True)
+        return store if isinstance(store, dict) else {}
 
     def _save_store(self, store: dict) -> None:
-        path = self._store_path()
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        temp_path = f"{path}.tmp"
-        with open(temp_path, "w", encoding="utf-8") as file:
-            json.dump(store, file, indent=2, ensure_ascii=False)
-        os.replace(temp_path, path)
+        self.cabinet.put(*STORE_KEY, value=store)
 
     def sync(self) -> bool:
         """

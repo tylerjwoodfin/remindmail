@@ -121,7 +121,7 @@ remind -m cabinet --config
 
 ### Reminder Stats
 - `remind --stats` shows, for each day, how many reminders were sent and how many you archived **the same day**, with a bar graph. Below that:
-  - sent and same-day % by month and by day of the week
+  - sent and same-day % for each of the last 12 months, and by day of the week
   - averages per month and per day, and your busiest day
   - your current and best streak of days with every reminder archived the same day
   - when you usually archive, and how long after a reminder arrives
@@ -130,6 +130,7 @@ remind -m cabinet --config
 - Mail servers don't record when a message was moved, so RemindMail records it: `remind --stats-sync` reads your inbox, archive and trash over IMAP and saves the time it first sees each reminder in the archive. If that's still the day the reminder was sent, it was archived the same day. `remind --stats` also syncs first.
 - Schedule the sync so reminders archived late in the day are seen before midnight:
   - `*/15 * * * * remind --stats-sync`
+- Synced data is kept in Cabinet under `remindmail → stats_data` (one small entry per reminder).
 - Sent counts go back as far as your mailbox does. Same-day results start on the day of the first sync; earlier days show `?`. Reminders titled only `test` are not counted.
 - By default it logs in with `email → imap_server`, `email → from` and `email → from_pw`, which works when reminders are sent to the same account they're sent from (an alias on your own domain, for example). Only emails from `email → from` whose subject starts with `subject_prefix` are counted.
 - Optional settings, added using `cabinet -e`:
@@ -138,7 +139,6 @@ remind -m cabinet --config
   "remindmail": {
     "stats": {
       "timezone": "America/Chicago", # optional - when your day starts and ends (default: the system timezone)
-      "file": "~/.local/share/remindmail/stats.json", # optional - where archive times are saved
       "imap_server": "imap.fastmail.com", # optional - default email → imap_server
       "username": "ReceivingAccount", # optional - default email → from
       "password": "AnAppPassword", # optional - default email → from_pw

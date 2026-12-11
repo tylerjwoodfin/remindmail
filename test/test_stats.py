@@ -1,7 +1,5 @@
 import imaplib
 import json
-import os
-import tempfile
 import unittest
 from datetime import date, datetime, timedelta
 from email.header import Header
@@ -25,6 +23,7 @@ from remind.stats import (
     fetch_reminders,
     insights,
     outcome,
+    store_key,
     title_from_subject,
     update_store,
 )
@@ -94,8 +93,16 @@ class _FakeImap:
 class _FakeCabinet:
     def __init__(self, settings):
         self.settings = settings
+        self.puts = 0
 
-    def get(self, *keys, return_type=None):
+    def put(self, *keys, value=None):
+        target = self.settings
+        for key in keys[:-1]:
+            target = target.setdefault(key, {})
+        target[keys[-1]] = json.loads(json.dumps(value))  # stored as a copy
+        self.puts += 1
+
+    def get(self, *keys, return_type=None, force_cache_update=False):
         value = self.settings
         for key in keys:
             if not isinstance(value, dict) or key not in value:
@@ -138,7 +145,7 @@ class UpdateStoreTests(unittest.TestCase):
         store = update_store(store, [MailboxReminder("a", "Dishes", at(9, 7), ARCHIVE)], at(9, 9))
         store = update_store(store, [MailboxReminder("a", "Dishes", at(9, 7), ARCHIVE)], at(9, 10))
 
-        saved = store["reminders"]["a"]
+        saved = store["reminders"][store_key("a")]
         self.assertEqual(saved["archived_at"], at(9, 9).isoformat())
         self.assertTrue(saved["tracked_before_archive"])
         self.assertFalse(saved["in_inbox"])
@@ -147,21 +154,21 @@ class UpdateStoreTests(unittest.TestCase):
     def test_already_archived_on_first_sync_is_untracked(self):
         store = update_store({}, [MailboxReminder("a", "Dishes", at(9, 7), ARCHIVE)], at(9, 8))
 
-        saved = store["reminders"]["a"]
+        saved = store["reminders"][store_key("a")]
         self.assertFalse(saved["tracked_before_archive"])
         self.assertEqual(saved["archived_at"], at(9, 8).isoformat())
 
     def test_sent_after_last_sync_is_tracked(self):
         store = update_store({}, [], at(9, 6))
         store = update_store(store, [MailboxReminder("a", "Dishes", at(9, 7), ARCHIVE)], at(9, 8))
-        self.assertTrue(store["reminders"]["a"]["tracked_before_archive"])
+        self.assertTrue(store["reminders"][store_key("a")]["tracked_before_archive"])
 
     def test_in_inbox_follows_the_latest_sync(self):
         store = update_store({}, [MailboxReminder("a", "Dishes", at(9, 7), INBOX)], at(9, 8))
-        self.assertTrue(store["reminders"]["a"]["in_inbox"])
+        self.assertTrue(store["reminders"][store_key("a")]["in_inbox"])
         store = update_store(store, [MailboxReminder("a", "Dishes", at(9, 7), TRASH)], at(9, 9))
-        self.assertFalse(store["reminders"]["a"]["in_inbox"])
-        self.assertIsNone(store["reminders"]["a"]["archived_at"])
+        self.assertFalse(store["reminders"][store_key("a")]["in_inbox"])
+        self.assertIsNone(store["reminders"][store_key("a")]["archived_at"])
 
 
 class OutcomeTests(unittest.TestCase):
@@ -267,6 +274,22 @@ class InsightsTests(unittest.TestCase):
         self.assertEqual(data.left_late, [("Laundry", 5, 80.0)])
         self.assertEqual((data.open_count, data.oldest_open), (2, ("Mop", 5)))
 
+    def test_months_cover_the_last_twelve(self):
+        store = store_of(
+            entry("Dishes", datetime(2025, 1, 5, 7, tzinfo=PACIFIC)),
+            entry("Dishes", datetime(2027, 3, 5, 7, tzinfo=PACIFIC)),
+        )
+        data = insights(store, date(2027, 3, 10), PACIFIC)
+        self.assertEqual([m for m, _, _ in data.months][0], "2026-04")
+        self.assertEqual(len(data.months), 12)
+        self.assertEqual(data.months[-1][:2], ("2027-03", 1))
+        self.assertEqual(data.months[0][1:], (0, None))
+
+    def test_months_start_with_the_first_reminder(self):
+        store = store_of(entry("Dishes", at(25, 7, month=11)))
+        data = insights(store, date(2027, 1, 2), PACIFIC)
+        self.assertEqual([m for m, _, _ in data.months], ["2026-11", "2026-12", "2027-01"])
+
     def test_nothing_tracked(self):
         self.assertIsNone(insights({}, date(2026, 12, 4), PACIFIC))
 
@@ -303,14 +326,11 @@ class FetchRemindersTests(unittest.TestCase):
 
 class ReminderStatsTests(unittest.TestCase):
     def setUp(self):
-        self.tmpdir = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmpdir.cleanup)
-        self.store_path = os.path.join(self.tmpdir.name, "nested", "stats.json")
         self.clock = [at(10, 8)]
 
     def _settings(self, **email):
         return {
-            "remindmail": {"stats": {"file": self.store_path, "timezone": "America/Los_Angeles"}},
+            "remindmail": {"stats": {"timezone": "America/Los_Angeles"}},
             "email": {"imap_server": "imap.example.com", "from": SENDER, "from_pw": "pw", **email},
         }
 
@@ -322,9 +342,8 @@ class ReminderStatsTests(unittest.TestCase):
             connected.append((server, port))
             return imap
 
-        runner = ReminderStats(
-            _FakeCabinet(settings), console, connect=connect, now=lambda: self.clock[0]
-        )
+        self.cabinet = _FakeCabinet(settings)
+        runner = ReminderStats(self.cabinet, console, connect=connect, now=lambda: self.clock[0])
         return runner, console, connected
 
     def test_first_sync_reads_everything_and_saves(self):
@@ -341,9 +360,9 @@ class ReminderStatsTests(unittest.TestCase):
         self.assertEqual(connected, [("imap.example.com", 993)])
         self.assertEqual(imap.logged_in, (SENDER, "pw"))
         self.assertTrue(imap.logged_out)
-        with open(self.store_path, encoding="utf-8") as file:
-            saved = json.load(file)
-        self.assertIn("<1@x>", saved["reminders"])
+        saved = self.cabinet.get("remindmail", "stats_data")
+        self.assertIn(store_key("<1@x>"), saved["reminders"])
+        self.assertEqual(saved["reminders"][store_key("<1@x>")]["title"], "Dishes")
         self.assertIn(("Archive", "SINCE", "01-Jan-1970", "FROM", f'"{SENDER}"'), imap.searches)
 
     def test_later_syncs_read_the_whole_inbox_and_recent_archive(self):
@@ -405,7 +424,7 @@ class ReminderStatsTests(unittest.TestCase):
         self.assertFalse(runner.show())
         self.assertIn("AUTHENTICATIONFAILED", console.export_text())
         self.assertTrue(imap.logged_out)
-        self.assertFalse(os.path.exists(self.store_path))
+        self.assertEqual(self.cabinet.puts, 0)
 
     def test_unknown_timezone_is_reported(self):
         settings = self._settings()
