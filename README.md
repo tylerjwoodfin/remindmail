@@ -119,6 +119,40 @@ remind -m cabinet --config
 
 - When `update-checks` is `true` (the default), `remind --generate` checks PyPI for a newer RemindMail version. If one is available, you get a single email per release (subject like `🎉 RemindMail 4.0.0 Released`) with upgrade instructions. Set `"update-checks": false` to disable. RemindMail stores `last_notified_version` automatically so each version is only emailed once.
 
+### Reminder Stats
+- `remind --stats` shows, for each day, how many reminders were sent and how many you archived **the same day**, with a bar graph. Below that:
+  - sent and same-day % for each of the last 12 months, and by day of the week
+  - averages per month and per day, and your busiest day
+  - your current and best streak of days with every reminder archived the same day
+  - when you usually archive, and how long after a reminder arrives
+  - your most frequent reminders, and the ones most often left past their day
+  - how many reminders are in your inbox now, and the oldest
+- Mail servers don't record when a message was moved, so RemindMail records it: `remind --stats-sync` reads your inbox, archive and trash over IMAP and saves the time it first sees each reminder in the archive. If that's still the day the reminder was sent, it was archived the same day. `remind --stats` also syncs first.
+- Schedule the sync so reminders archived late in the day are seen before midnight:
+  - `*/15 * * * * remind --stats-sync`
+- Synced data is kept in Cabinet under `remindmail → stats_data`, about 200 bytes per reminder.
+- The first sync reads your whole mailbox, so sent counts go back as far as it does. Later syncs only read recent mail. Same-day results start on the day of the first sync; earlier days show `?`. Reminders titled only `test` are not counted.
+- By default it logs in with `email → imap_server`, `email → from` and `email → from_pw`, which works when reminders are sent to the same account they're sent from (an alias on your own domain, for example).
+- Emails whose subject starts with `subject_prefix` count as reminders, whoever sent them, so reminders sent from an older address still count. If other mail could start with your prefix, list the addresses reminders come from in `senders`. Copies of the same email (same Message-ID) count once.
+- Optional settings, added using `cabinet -e`:
+```json
+{
+  "remindmail": {
+    "stats": {
+      "timezone": "America/Los_Angeles", # optional - when your day starts and ends (default: the system timezone)
+      "senders": ["reminders@example.com"], # optional - only count reminders from these addresses
+      "imap_server": "imap.fastmail.com", # optional - default email → imap_server
+      "username": "ReceivingAccount", # optional - default email → from
+      "password": "AnAppPassword", # optional - default email → from_pw
+      "port": 993, # optional - default 993
+      "inbox_folder": "INBOX", # optional - default "INBOX"
+      "archive_folder": "Archive", # optional - default "Archive"
+      "trash_folder": "Trash" # optional - default "Trash"
+    }
+  }
+}
+```
+
 ### MongoDB Configuration
 - MongoDB is used to log reminders when `mongodb_enabled` is set to `true`.
 - This is configured via the Cabinet configuration in `~/.config/cabinet/config.json` - see [https://www.github.com/tyjerwoodfin/cabinet](https://www.github.com/tyjerwoodfin/cabinet) for configuration instructions.
@@ -163,6 +197,8 @@ remind -m cabinet --config
   - Text search examples: `remind --find laundry`, `remind --find monday`
   - Date search examples: `remind --find 2025-04-24`, `remind --find 04/24`
   - If search text is a valid date, displays reminders that would send on that date.
+- `remind --stats`: Shows how many reminders were sent and archived the same day, for each of the last 14 days, with a bar graph. `remind --stats 30` covers the last 30 days. See [Reminder Stats](#reminder-stats) for setup.
+- `remind --stats-sync`: Records when reminders are archived, for `--stats`. Schedule it every 15 minutes or so.
 - `cabinet --config`: Configures [cabinet](https://pypi.org/project/cabinet/)
 
 ## Scheduling Reminders With TUI
