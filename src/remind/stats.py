@@ -1,42 +1,53 @@
 """
 Reminder completion stats.
 
-RemindMail can't see what happens to an email after it is sent, so `remind --stats`
-reads the recipient's mailbox over IMAP. Every reminder email still in the inbox,
-archive or trash counts as sent. One that was moved to the archive counts as
-completed. Reminders titled only "test" are left out of both counts.
+A reminder counts as completed when it is archived on the same day it was sent.
+Mail servers don't record when a message was moved, so RemindMail records it
+itself: each sync reads the inbox, archive and trash over IMAP and notes the
+time it first finds each reminder in the archive. Run `remind --stats-sync`
+often (every 15 minutes, say) so those times are close to when you archived.
+
+Reminders titled only "test" are left out. Reminders that were already in the
+archive when tracking started have no known archive time and are left out too.
 """
 
 import email
 import imaplib
+import json
+import os
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from email import policy
 from email.utils import parsedate_to_datetime
 from typing import Callable, Dict, Iterable, List, Optional
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from rich.console import Console
 from rich.table import Table
 
 DEFAULT_DAYS = 14
 DEFAULT_SUBJECT_PREFIX = "📌 "
+DEFAULT_STATS_FILE = "~/.local/share/remindmail/stats.json"
+# Days read on the first sync, before there's a previous sync to start from.
+FIRST_SYNC_DAYS = 14
 # Icons that Reminder.send_email() puts between the prefix and the title.
 SUBJECT_ICONS = ("🗒️", "💻")
 BAR_WIDTH = 30
 
 
 @dataclass(frozen=True)
-class SentReminder:
-    """A reminder email found in the mailbox."""
+class MailboxReminder:
+    """A reminder email found in the mailbox during a sync."""
 
+    message_id: str
     title: str
-    sent_on: date
+    sent_at: datetime
     is_archived: bool
 
 
 @dataclass(frozen=True)
 class DayStats:
-    """Sent and completed counts for one day."""
+    """Sent and same-day completed counts for one day."""
 
     day: date
     sent: int
@@ -70,32 +81,8 @@ def is_test(title: str) -> bool:
     return title.strip().lower() == "test"
 
 
-def daily_stats(
-    reminders: Iterable[SentReminder], start: date, end: date
-) -> List[DayStats]:
-    """
-    Counts sent and completed reminders for each day from start to end, inclusive.
-    Days with nothing sent are included so gaps show up.
-    """
-    sent: Dict[date, int] = {}
-    completed: Dict[date, int] = {}
-    for item in reminders:
-        if is_test(item.title) or not start <= item.sent_on <= end:
-            continue
-        sent[item.sent_on] = sent.get(item.sent_on, 0) + 1
-        if item.is_archived:
-            completed[item.sent_on] = completed.get(item.sent_on, 0) + 1
-
-    days = []
-    day = start
-    while day <= end:
-        days.append(DayStats(day, sent.get(day, 0), completed.get(day, 0)))
-        day += timedelta(days=1)
-    return days
-
-
-def _quote(folder: str) -> str:
-    return '"' + folder.replace("\\", "\\\\").replace('"', '\\"') + '"'
+def _quote(value: str) -> str:
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
 def fetch_reminders(
@@ -104,13 +91,13 @@ def fetch_reminders(
     since: date,
     prefix: str,
     sender: Optional[str] = None,
-) -> List[SentReminder]:
+) -> List[MailboxReminder]:
     """
-    Reads the subject and date of each RemindMail email in the given folders.
+    Reads the headers of each RemindMail email in the given folders.
 
     Args:
         imap: A logged-in IMAP connection.
-        folders: Folder name -> whether emails there count as archived.
+        folders: Folder name -> whether it is the archive.
             Folders that don't exist are skipped.
         since: Only emails sent on or after this day are read.
         prefix: The subject prefix RemindMail uses.
@@ -120,7 +107,7 @@ def fetch_reminders(
     if sender:
         criteria += ["FROM", _quote(sender)]
 
-    found: List[SentReminder] = []
+    found: List[MailboxReminder] = []
     for folder, is_archive in folders.items():
         status, _ = imap.select(_quote(folder), readonly=True)
         if status != "OK":
@@ -132,7 +119,8 @@ def fetch_reminders(
             continue
 
         status, data = imap.fetch(
-            b",".join(ids).decode(), "(BODY.PEEK[HEADER.FIELDS (SUBJECT DATE)])"
+            b",".join(ids).decode(),
+            "(BODY.PEEK[HEADER.FIELDS (SUBJECT DATE MESSAGE-ID)])",
         )
         if status != "OK":
             continue
@@ -148,18 +136,82 @@ def fetch_reminders(
                 sent_at = parsedate_to_datetime(str(headers.get("date", "")))
             except (TypeError, ValueError):
                 continue
-            if sent_at.tzinfo is not None:
-                sent_at = sent_at.astimezone()
-            found.append(SentReminder(title, sent_at.date(), is_archive))
+            sent_at = sent_at.astimezone()  # a naive time is taken as local
+            message_id = str(headers.get("message-id", "")).strip()
+            if not message_id:
+                message_id = f"{sent_at.isoformat()} {title}"
+            found.append(MailboxReminder(message_id, title, sent_at, is_archive))
     return found
 
 
-def render(console: Console, days: List[DayStats]) -> None:
+def update_store(
+    store: dict, reminders: Iterable[MailboxReminder], now: datetime
+) -> dict:
+    """
+    Records newly seen reminders and the first time each one is seen archived.
+
+    A reminder first seen already archived gets `archived_at` = now only if it
+    was sent after the previous sync; otherwise its archive time is unknown.
+    """
+    last_sync = store.get("last_sync")
+    last_sync_at = datetime.fromisoformat(last_sync) if last_sync else None
+    tracked = store.setdefault("reminders", {})
+
+    for item in reminders:
+        entry = tracked.get(item.message_id)
+        if entry is None:
+            entry = {
+                "title": item.title,
+                "sent_at": item.sent_at.isoformat(),
+                "archived_at": None,
+                "archive_time_unknown": False,
+            }
+            tracked[item.message_id] = entry
+            if item.is_archived and (last_sync_at is None or item.sent_at < last_sync_at):
+                entry["archive_time_unknown"] = True
+                continue
+        if item.is_archived and not entry["archived_at"] and not entry["archive_time_unknown"]:
+            entry["archived_at"] = now.isoformat()
+
+    store["last_sync"] = now.isoformat()
+    return store
+
+
+def daily_stats(
+    store: dict, start: date, end: date, tz: Optional[ZoneInfo] = None
+) -> List[DayStats]:
+    """
+    Counts sent reminders and those archived the same day, for each day from
+    start to end, inclusive. Days with nothing sent are included so gaps show up.
+    Days run midnight to midnight in `tz` (default: the system timezone).
+    """
+    sent: Dict[date, int] = {}
+    completed: Dict[date, int] = {}
+    for entry in store.get("reminders", {}).values():
+        if is_test(entry["title"]) or entry.get("archive_time_unknown"):
+            continue
+        day = datetime.fromisoformat(entry["sent_at"]).astimezone(tz).date()
+        if not start <= day <= end:
+            continue
+        sent[day] = sent.get(day, 0) + 1
+        archived_at = entry.get("archived_at")
+        if archived_at and datetime.fromisoformat(archived_at).astimezone(tz).date() == day:
+            completed[day] = completed.get(day, 0) + 1
+
+    days = []
+    day = start
+    while day <= end:
+        days.append(DayStats(day, sent.get(day, 0), completed.get(day, 0)))
+        day += timedelta(days=1)
+    return days
+
+
+def render(console: Console, days: List[DayStats], today: Optional[date] = None) -> None:
     """Prints a table of daily stats, with a bar of sent vs. completed per day."""
     most_sent = max((d.sent for d in days), default=0)
     scale = BAR_WIDTH / most_sent if most_sent > BAR_WIDTH else 1
 
-    table = Table(title="Reminders sent vs. completed")
+    table = Table(title="Reminders archived the same day they were sent")
     table.add_column("Day")
     table.add_column("Sent", justify="right")
     table.add_column("Done", justify="right")
@@ -171,13 +223,10 @@ def render(console: Console, days: List[DayStats]) -> None:
         undone = round(item.sent * scale) - done
         bar = f"[green]{'█' * done}[/green][dim]{'░' * undone}[/dim]"
         percent = "—" if item.percent is None else f"{item.percent:.0f}%"
-        table.add_row(
-            item.day.strftime("%a %b %d"),
-            str(item.sent),
-            str(item.completed),
-            percent,
-            bar,
-        )
+        label = item.day.strftime("%a %b %d")
+        if item.day == today:
+            label += " (so far)"
+        table.add_row(label, str(item.sent), str(item.completed), percent, bar)
 
     total_sent = sum(d.sent for d in days)
     total_done = sum(d.completed for d in days)
@@ -191,34 +240,54 @@ def render(console: Console, days: List[DayStats]) -> None:
 
 
 class ReminderStats:
-    """Loads settings from Cabinet, reads the mailbox and prints the stats."""
+    """Loads settings from Cabinet, syncs archive times and prints the stats."""
 
     def __init__(
         self,
         cabinet,
         console: Console,
         connect: Callable[[str, int], imaplib.IMAP4] = imaplib.IMAP4_SSL,
-        today: Optional[date] = None,
+        now: Optional[Callable[[], datetime]] = None,
     ) -> None:
         self.cabinet = cabinet
         self.console = console
         self.connect = connect
-        self.today = today or datetime.now().date()
+        self.now = now or (lambda: datetime.now().astimezone())
+
+    def _timezone(self) -> Optional[ZoneInfo]:
+        """The timezone days are counted in; None means the system timezone."""
+        name = self._setting("timezone")
+        return ZoneInfo(name) if name else None
 
     def _setting(self, key: str):
         return self.cabinet.get("remindmail", "stats", key)
 
-    def show(self, days: int = DEFAULT_DAYS) -> bool:
+    def _store_path(self) -> str:
+        path = self._setting("file") or DEFAULT_STATS_FILE
+        return os.path.expanduser(os.path.expandvars(path))
+
+    def _load_store(self) -> dict:
+        try:
+            with open(self._store_path(), encoding="utf-8") as file:
+                return json.load(file)
+        except FileNotFoundError:
+            return {}
+
+    def _save_store(self, store: dict) -> None:
+        path = self._store_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        temp_path = f"{path}.tmp"
+        with open(temp_path, "w", encoding="utf-8") as file:
+            json.dump(store, file, indent=2, ensure_ascii=False)
+        os.replace(temp_path, path)
+
+    def sync(self) -> bool:
         """
-        Prints stats for the last `days` days, today included.
+        Reads the mailbox and records when reminders were first seen archived.
 
         Returns:
             bool: False if settings are missing or the mailbox can't be read.
         """
-        if days < 1:
-            self.console.print("[red]--stats needs a number of days of 1 or more.[/red]")
-            return False
-
         # Most setups send reminders to the same account they're sent from,
         # so the stats login defaults to the `email` login.
         server = self._setting("imap_server") or self.cabinet.get("email", "imap_server")
@@ -230,7 +299,7 @@ class ReminderStats:
                 "Set `email → imap_server` (e.g. imap.fastmail.com) with `cabinet -e`.\n"
                 "If reminders go to a different account than `email → from`, set\n"
                 '  remindmail → stats → "imap_server", "username", "password"\n'
-                "See README.md (Reminder Stats) for the optional folder settings."
+                "See README.md (Reminder Stats) for the optional settings."
             )
             return False
 
@@ -245,14 +314,22 @@ class ReminderStats:
             or DEFAULT_SUBJECT_PREFIX
         )
         sender = self.cabinet.get("email", "from")
-        start = self.today - timedelta(days=days - 1)
+
+        store = self._load_store()
+        now = self.now()
+        last_sync = store.get("last_sync")
+        if last_sync:
+            # A day earlier, so reminders sent just before the last sync are reread.
+            since = datetime.fromisoformat(last_sync).date() - timedelta(days=1)
+        else:
+            since = now.date() - timedelta(days=FIRST_SYNC_DAYS)
 
         try:
             imap = self.connect(server, port)
             try:
                 imap.login(username, password)
                 reminders = fetch_reminders(
-                    imap, folders, start, prefix, sender if isinstance(sender, str) else None
+                    imap, folders, since, prefix, sender if isinstance(sender, str) else None
                 )
             finally:
                 try:
@@ -263,5 +340,46 @@ class ReminderStats:
             self.console.print(f"[red]Could not read the mailbox at {server}: {error}[/red]")
             return False
 
-        render(self.console, daily_stats(reminders, start, self.today))
+        self._save_store(update_store(store, reminders, now))
+        return True
+
+    def show(self, days: int = DEFAULT_DAYS) -> bool:
+        """
+        Syncs, then prints stats for the last `days` days, today included.
+
+        Returns:
+            bool: False if the sync failed.
+        """
+        if days < 1:
+            self.console.print("[red]--stats needs a number of days of 1 or more.[/red]")
+            return False
+        try:
+            tz = self._timezone()
+        except (ZoneInfoNotFoundError, ValueError):
+            self.console.print(
+                f"[red]Unknown timezone in remindmail → stats → timezone: "
+                f"{self._setting('timezone')!r} (use a name like America/Chicago).[/red]"
+            )
+            return False
+        if not self.sync():
+            return False
+
+        store = self._load_store()
+        today = self.now().astimezone(tz).date()
+        start = today - timedelta(days=days - 1)
+        render(self.console, daily_stats(store, start, today, tz), today)
+
+        started = min(
+            (
+                datetime.fromisoformat(e["sent_at"]).astimezone(tz).date()
+                for e in store.get("reminders", {}).values()
+                if not e.get("archive_time_unknown")
+            ),
+            default=None,
+        )
+        if started is None or started > start:
+            self.console.print(
+                "[dim]Archive times are recorded from the first sync on, so earlier "
+                "days have no data. Schedule `remind --stats-sync` to keep them accurate.[/dim]"
+            )
         return True

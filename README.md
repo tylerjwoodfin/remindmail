@@ -120,12 +120,19 @@ remind -m cabinet --config
 - When `update-checks` is `true` (the default), `remind --generate` checks PyPI for a newer RemindMail version. If one is available, you get a single email per release (subject like `🎉 RemindMail 4.0.0 Released`) with upgrade instructions. Set `"update-checks": false` to disable. RemindMail stores `last_notified_version` automatically so each version is only emailed once.
 
 ### Reminder Stats
-- `remind --stats` reads the mailbox your reminders are sent to over IMAP. By default it logs in with `email → imap_server`, `email → from` and `email → from_pw`, which works when reminders are sent to the same account they're sent from (an alias on your own domain, for example).
-- If reminders go to a different account, or you want different folders, add any of these using `cabinet -e`:
+- `remind --stats` shows, for each day, how many reminders were sent and how many you archived **the same day**, with a bar graph.
+- Mail servers don't record when a message was moved, so RemindMail records it: `remind --stats-sync` reads your inbox, archive and trash over IMAP and saves the time it first sees each reminder in the archive. `remind --stats` also syncs first.
+- Schedule the sync so archive times stay close to when you archived. A reminder archived after the last sync of its day counts as next-day:
+  - `*/15 * * * * remind --stats-sync`
+- Tracking starts with the first sync. Reminders already archived by then have no known archive time and are left out. Reminders titled only `test` are not counted.
+- By default it logs in with `email → imap_server`, `email → from` and `email → from_pw`, which works when reminders are sent to the same account they're sent from (an alias on your own domain, for example). Only emails from `email → from` whose subject starts with `subject_prefix` are counted.
+- Optional settings, added using `cabinet -e`:
 ```json
 {
   "remindmail": {
     "stats": {
+      "timezone": "America/Chicago", # optional - when your day starts and ends (default: the system timezone)
+      "file": "~/.local/share/remindmail/stats.json", # optional - where archive times are saved
       "imap_server": "imap.fastmail.com", # optional - default email → imap_server
       "username": "ReceivingAccount", # optional - default email → from
       "password": "AnAppPassword", # optional - default email → from_pw
@@ -137,8 +144,6 @@ remind -m cabinet --config
   }
 }
 ```
-- A reminder email in the inbox, archive or trash counts as **sent**. One you moved to the archive counts as **completed**. Reminders titled only `test` are not counted.
-- Only emails from `email → from` whose subject starts with `subject_prefix` are counted.
 
 ### MongoDB Configuration
 - MongoDB is used to log reminders when `mongodb_enabled` is set to `true`.
@@ -184,7 +189,8 @@ remind -m cabinet --config
   - Text search examples: `remind --find laundry`, `remind --find monday`
   - Date search examples: `remind --find 2025-04-24`, `remind --find 04/24`
   - If search text is a valid date, displays reminders that would send on that date.
-- `remind --stats`: Shows how many reminders were sent and completed (archived) each day for the last 14 days, with a bar graph. `remind --stats 30` covers the last 30 days. See [Reminder Stats](#reminder-stats) for setup.
+- `remind --stats`: Shows how many reminders were sent and archived the same day, for each of the last 14 days, with a bar graph. `remind --stats 30` covers the last 30 days. See [Reminder Stats](#reminder-stats) for setup.
+- `remind --stats-sync`: Records when reminders are archived, for `--stats`. Schedule it every 15 minutes or so.
 - `cabinet --config`: Configures [cabinet](https://pypi.org/project/cabinet/)
 
 ## Scheduling Reminders With TUI
