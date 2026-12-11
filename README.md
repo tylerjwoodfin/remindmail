@@ -119,6 +119,27 @@ remind -m cabinet --config
 
 - When `update-checks` is `true` (the default), `remind --generate` checks PyPI for a newer RemindMail version. If one is available, you get a single email per release (subject like `🎉 RemindMail 4.0.0 Released`) with upgrade instructions. Set `"update-checks": false` to disable. RemindMail stores `last_notified_version` automatically so each version is only emailed once.
 
+### Reminder Stats
+- `remind --stats` reads the mailbox your reminders are **sent to** (not the `email → from` account), so it needs its own IMAP login. Use an app password; it only needs read access.
+- add the properties below using `cabinet -e`:
+```json
+{
+  "remindmail": {
+    "stats": {
+      "imap_server": "imap.fastmail.com",
+      "username": "RemindersSentToThisEmailAddress",
+      "password": "AnAppPassword",
+      "port": 993, # optional - default 993
+      "inbox_folder": "INBOX", # optional - default "INBOX"
+      "archive_folder": "Archive", # optional - default "Archive"
+      "trash_folder": "Trash" # optional - default "Trash"
+    }
+  }
+}
+```
+- A reminder email in the inbox, archive or trash counts as **sent**. One you moved to the archive counts as **completed**. Reminders titled only `test` are not counted.
+- Only emails from `email → from` whose subject starts with `subject_prefix` are counted.
+
 ### MongoDB Configuration
 - MongoDB is used to log reminders when `mongodb_enabled` is set to `true`.
 - This is configured via the Cabinet configuration in `~/.config/cabinet/config.json` - see [https://www.github.com/tyjerwoodfin/cabinet](https://www.github.com/tyjerwoodfin/cabinet) for configuration instructions.
@@ -163,6 +184,7 @@ remind -m cabinet --config
   - Text search examples: `remind --find laundry`, `remind --find monday`
   - Date search examples: `remind --find 2025-04-24`, `remind --find 04/24`
   - If search text is a valid date, displays reminders that would send on that date.
+- `remind --stats`: Shows how many reminders were sent and completed (archived) each day for the last 14 days, with a bar graph. `remind --stats 30` covers the last 30 days. See [Reminder Stats](#reminder-stats) for setup.
 - `cabinet --config`: Configures [cabinet](https://pypi.org/project/cabinet/)
 
 ## Scheduling Reminders With TUI

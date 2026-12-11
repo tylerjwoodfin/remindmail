@@ -6,6 +6,7 @@ import argparse
 from importlib.metadata import version
 from . import reminder_manager
 from . import query_manager
+from . import stats
 
 
 def handle_args(
@@ -119,6 +120,16 @@ def handle_args(
         const="",
     )
 
+    parser.add_argument(
+        "--stats",
+        help="show how many reminders were sent vs. completed (archived) per day "
+        f"for the last DAYS days (default {stats.DEFAULT_DAYS})",
+        nargs="?",
+        const=stats.DEFAULT_DAYS,
+        type=int,
+        metavar="DAYS",
+    )
+
     try:
         args = parser.parse_args()
 
@@ -148,6 +159,8 @@ def handle_args(
             manager_r.parse_reminders_file(is_print=True)
         elif args.find:
             manager_r.find_reminders(args.find)
+        elif args.stats is not None:
+            stats.ReminderStats(manager_r.cabinet, manager_r.console).show(args.stats)
         else:
             # handle title
             title = args.title
