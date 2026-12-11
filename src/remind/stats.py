@@ -19,7 +19,7 @@ from collections import Counter
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from email import policy
-from email.utils import parsedate_to_datetime
+from email.utils import parseaddr, parsedate_to_datetime
 from typing import Callable, Dict, Iterable, List, Optional, Tuple
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -32,6 +32,8 @@ DEFAULT_SUBJECT_PREFIX = "📌 "
 # Where synced data is kept in Cabinet, apart from the `remindmail → stats` settings.
 STORE_KEY = ("remindmail", "stats_data")
 MONTHS_SHOWN = 12
+# Messages fetched per IMAP command, so large mailboxes don't make huge commands.
+FETCH_CHUNK = 2000
 # The first sync reads the whole mailbox.
 EARLIEST = date(1970, 1, 1)
 # Icons that Reminder.send_email() puts between the prefix and the title.
@@ -117,7 +119,7 @@ def fetch_reminders(
     folders: Dict[str, str],
     since: date,
     prefix: str,
-    sender: Optional[str] = None,
+    senders: Optional[Iterable[str]] = None,
 ) -> List[MailboxReminder]:
     """
     Reads the headers of each RemindMail email in the given folders.
@@ -128,11 +130,9 @@ def fetch_reminders(
             Folders that don't exist are skipped.
         since: Only emails sent on or after this day are read.
         prefix: The subject prefix RemindMail uses.
-        sender: If set, only emails from this address are read.
+        senders: If set, only emails from these addresses count.
     """
-    criteria = ["SINCE", since.strftime("%d-%b-%Y")]
-    if sender:
-        criteria += ["FROM", _quote(sender)]
+    allowed = {s.strip().lower() for s in senders} if senders else None
 
     found: List[MailboxReminder] = []
     for folder, kind in folders.items():
@@ -140,25 +140,26 @@ def fetch_reminders(
         if status != "OK":
             continue
 
-        status, data = imap.search(None, *criteria)
+        status, data = imap.search(None, "SINCE", since.strftime("%d-%b-%Y"))
         ids = data[0].split() if status == "OK" and data and data[0] else []
-        if not ids:
-            continue
 
-        status, data = imap.fetch(
-            b",".join(ids).decode(),
-            "(BODY.PEEK[HEADER.FIELDS (SUBJECT DATE MESSAGE-ID)])",
-        )
-        if status != "OK":
-            continue
+        parts = []
+        for i in range(0, len(ids), FETCH_CHUNK):
+            status, data = imap.fetch(
+                b",".join(ids[i : i + FETCH_CHUNK]).decode(),
+                "(BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)])",
+            )
+            if status == "OK":
+                parts += [part for part in data if isinstance(part, tuple)]
 
-        for part in data:
-            if not isinstance(part, tuple):
-                continue
+        for part in parts:
             headers = email.message_from_bytes(part[1], policy=policy.default)
             title = title_from_subject(str(headers.get("subject", "")), prefix)
             if title is None:
                 continue
+            if allowed is not None:
+                if parseaddr(str(headers.get("from", "")))[1].lower() not in allowed:
+                    continue
             try:
                 sent_at = parsedate_to_datetime(str(headers.get("date", "")))
             except (TypeError, ValueError):
@@ -660,16 +661,20 @@ class ReminderStats:
             self.cabinet.get("remindmail", "subject_prefix", return_type=str)
             or DEFAULT_SUBJECT_PREFIX
         )
-        sender = self.cabinet.get("email", "from")
-        sender = sender if isinstance(sender, str) else None
+        # The subject prefix identifies reminders. `senders` narrows that down if
+        # other mail could start with the same prefix.
+        senders = self._setting("senders")
+        if isinstance(senders, str):
+            senders = [senders]
 
         store = self._load_store()
         now = self.now()
         last_sync = store.get("last_sync")
-        if last_sync:
+        if store.get("history_read") and last_sync:
             # A day earlier, so reminders sent just before the last sync are reread.
             since = datetime.fromisoformat(last_sync).date() - timedelta(days=1)
         else:
+            # Read the whole mailbox once, so sent counts go back as far as it does.
             since = EARLIEST
 
         try:
@@ -677,8 +682,8 @@ class ReminderStats:
             try:
                 imap.login(username, password)
                 # The whole inbox (it's small), so we know what's still open.
-                reminders = fetch_reminders(imap, inbox, EARLIEST, prefix, sender)
-                reminders += fetch_reminders(imap, others, since, prefix, sender)
+                reminders = fetch_reminders(imap, inbox, EARLIEST, prefix, senders)
+                reminders += fetch_reminders(imap, others, since, prefix, senders)
             finally:
                 try:
                     imap.logout()
@@ -688,7 +693,9 @@ class ReminderStats:
             self.console.print(f"[red]Could not read the mailbox at {server}: {error}[/red]")
             return False
 
-        self._save_store(update_store(store, reminders, now))
+        store = update_store(store, reminders, now)
+        store["history_read"] = True
+        self._save_store(store)
         return True
 
     def show(self, days: int = DEFAULT_DAYS) -> bool:

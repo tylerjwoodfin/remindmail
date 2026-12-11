@@ -1,6 +1,7 @@
 import imaplib
 import json
 import unittest
+import unittest.mock
 from datetime import date, datetime, timedelta
 from email.header import Header
 from zoneinfo import ZoneInfo
@@ -37,9 +38,12 @@ def at(day: int, hour: int, minute: int = 0, month: int = 12) -> datetime:
     return datetime(2026, month, day, hour, minute, tzinfo=PACIFIC)
 
 
-def _headers(message_id: str, subject: str, sent: str) -> bytes:
+def _headers(message_id: str, subject: str, sent: str, sender: str) -> bytes:
     encoded = Header(subject, "utf-8").encode()
-    return f"Message-ID: {message_id}\r\nSubject: {encoded}\r\nDate: {sent}\r\n\r\n".encode()
+    return (
+        f"From: Cloud <{sender}>\r\nMessage-ID: {message_id}\r\n"
+        f"Subject: {encoded}\r\nDate: {sent}\r\n\r\n"
+    ).encode()
 
 
 class _FakeImap:
@@ -49,6 +53,7 @@ class _FakeImap:
         self.folders = folders
         self.selected = None
         self.searches = []
+        self.fetches = []
         self.logged_in = None
         self.logged_out = False
 
@@ -68,24 +73,16 @@ class _FakeImap:
 
     def search(self, charset, *criteria):
         self.searches.append((self.selected,) + criteria)
-        sender = None
-        if "FROM" in criteria:
-            sender = criteria[criteria.index("FROM") + 1].strip('"')
-        ids = [
-            str(i + 1)
-            for i, message in enumerate(self.folders[self.selected])
-            if sender is None or message[3] == sender
-        ]
+        ids = [str(i + 1) for i in range(len(self.folders[self.selected]))]
         return "OK", [" ".join(ids).encode()]
 
     def fetch(self, ids, parts):
         assert "PEEK" in parts
+        self.fetches.append(ids)
         data = []
         for msg_id in ids.split(","):
-            message_id, subject, sent, _ = self.folders[self.selected][int(msg_id) - 1]
-            data.append(
-                (f"{msg_id} (BODY[HEADER] {{1}}".encode(), _headers(message_id, subject, sent))
-            )
+            message = self.folders[self.selected][int(msg_id) - 1]
+            data.append((f"{msg_id} (BODY[HEADER] {{1}}".encode(), _headers(*message)))
             data.append(b")")
         return "OK", data
 
@@ -295,7 +292,32 @@ class InsightsTests(unittest.TestCase):
 
 
 class FetchRemindersTests(unittest.TestCase):
-    def test_reads_reminders_from_the_sender(self):
+    def test_reads_reminders_from_any_sender_by_default(self):
+        imap = _FakeImap(
+            {
+                "Archive": [
+                    ("<1@x>", "📌 Dishes", "Thu, 10 Dec 2026 04:00:00 +0000", SENDER),
+                    ("<2@x>", "📌 Laundry", "Sun, 14 Sep 2025 07:05:00 -0400", "old@x.com"),
+                    ("<3@x>", "Disk full", "Thu, 10 Dec 2026 04:00:00 +0000", SENDER),
+                ]
+            }
+        )
+
+        found = fetch_reminders(imap, {"Archive": ARCHIVE}, date(1970, 1, 1), "📌 ")
+
+        self.assertEqual(sorted(r.title for r in found), ["Dishes", "Laundry"])
+
+    def test_fetches_in_chunks(self):
+        message = ("<1@x>", "📌 Dishes", "Thu, 10 Dec 2026 04:00:00 +0000", SENDER)
+        imap = _FakeImap({"Archive": [message] * 5})
+
+        with unittest.mock.patch.object(stats, "FETCH_CHUNK", 2):
+            found = fetch_reminders(imap, {"Archive": ARCHIVE}, date(1970, 1, 1), "📌 ")
+
+        self.assertEqual(imap.fetches, ["1,2", "3,4", "5"])
+        self.assertEqual(len(found), 5)
+
+    def test_senders_narrow_it_down(self):
         imap = _FakeImap(
             {
                 "INBOX": [
@@ -314,14 +336,14 @@ class FetchRemindersTests(unittest.TestCase):
             {"INBOX": INBOX, "Archive": ARCHIVE, "Trash": TRASH},
             date(2026, 12, 1),
             "📌 ",
-            SENDER,
+            [SENDER.upper()],
         )
 
         self.assertEqual(
             sorted((r.message_id, r.title, r.folder) for r in found),
             [("<1@x>", "Dishes", INBOX), ("<4@x>", "Laundry", ARCHIVE)],
         )
-        self.assertIn(("INBOX", "SINCE", "01-Dec-2026", "FROM", f'"{SENDER}"'), imap.searches)
+        self.assertIn(("INBOX", "SINCE", "01-Dec-2026"), imap.searches)
 
 
 class ReminderStatsTests(unittest.TestCase):
@@ -363,7 +385,24 @@ class ReminderStatsTests(unittest.TestCase):
         saved = self.cabinet.get("remindmail", "stats_data")
         self.assertIn(store_key("<1@x>"), saved["reminders"])
         self.assertEqual(saved["reminders"][store_key("<1@x>")]["title"], "Dishes")
-        self.assertIn(("Archive", "SINCE", "01-Jan-1970", "FROM", f'"{SENDER}"'), imap.searches)
+        self.assertIn(("Archive", "SINCE", "01-Jan-1970"), imap.searches)
+        self.assertTrue(saved["history_read"])
+
+    def test_data_without_history_reads_everything_once(self):
+        imap = _FakeImap({"INBOX": [], "Archive": []})
+        settings = self._settings()
+        settings["remindmail"]["stats_data"] = {
+            "reminders": {},
+            "last_sync": at(9, 8).isoformat(),
+            "tracking_since": at(9, 8).isoformat(),
+        }
+        runner, _, _ = self._runner(settings, imap)
+
+        runner.sync()
+        runner.sync()
+
+        archive = [s[2] for s in imap.searches if s[0] == "Archive"]
+        self.assertEqual(archive, ["01-Jan-1970", "09-Dec-2026"])
 
     def test_later_syncs_read_the_whole_inbox_and_recent_archive(self):
         imap = _FakeImap({"INBOX": [], "Archive": []})

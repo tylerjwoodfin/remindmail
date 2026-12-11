@@ -130,15 +130,17 @@ remind -m cabinet --config
 - Mail servers don't record when a message was moved, so RemindMail records it: `remind --stats-sync` reads your inbox, archive and trash over IMAP and saves the time it first sees each reminder in the archive. If that's still the day the reminder was sent, it was archived the same day. `remind --stats` also syncs first.
 - Schedule the sync so reminders archived late in the day are seen before midnight:
   - `*/15 * * * * remind --stats-sync`
-- Synced data is kept in Cabinet under `remindmail → stats_data` (one small entry per reminder).
-- Sent counts go back as far as your mailbox does. Same-day results start on the day of the first sync; earlier days show `?`. Reminders titled only `test` are not counted.
-- By default it logs in with `email → imap_server`, `email → from` and `email → from_pw`, which works when reminders are sent to the same account they're sent from (an alias on your own domain, for example). Only emails from `email → from` whose subject starts with `subject_prefix` are counted.
+- Synced data is kept in Cabinet under `remindmail → stats_data`, about 200 bytes per reminder.
+- The first sync reads your whole mailbox, so sent counts go back as far as it does. Later syncs only read recent mail. Same-day results start on the day of the first sync; earlier days show `?`. Reminders titled only `test` are not counted.
+- By default it logs in with `email → imap_server`, `email → from` and `email → from_pw`, which works when reminders are sent to the same account they're sent from (an alias on your own domain, for example).
+- Emails whose subject starts with `subject_prefix` count as reminders, whoever sent them, so reminders sent from an older address still count. If other mail could start with your prefix, list the addresses reminders come from in `senders`. Copies of the same email (same Message-ID) count once.
 - Optional settings, added using `cabinet -e`:
 ```json
 {
   "remindmail": {
     "stats": {
-      "timezone": "America/Chicago", # optional - when your day starts and ends (default: the system timezone)
+      "timezone": "America/Los_Angeles", # optional - when your day starts and ends (default: the system timezone)
+      "senders": ["reminders@example.com"], # optional - only count reminders from these addresses
       "imap_server": "imap.fastmail.com", # optional - default email → imap_server
       "username": "ReceivingAccount", # optional - default email → from
       "password": "AnAppPassword", # optional - default email → from_pw
