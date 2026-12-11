@@ -24,6 +24,7 @@ from typing import Callable, Dict, Iterable, List, Optional, Tuple
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 DEFAULT_DAYS = 14
@@ -519,43 +520,81 @@ def render_insights(console: Console, data: Insights) -> None:
     console.print(months)
     console.print(weekdays)
 
-    lines = [
-        f"Since {data.first_day.strftime('%b %d, %Y')}: {data.total} reminders, "
-        f"about {data.per_month:.0f} a month ({data.per_day:.1f} a day)",
-        f"Busiest day: {data.busiest[0].strftime('%a %b %d, %Y')} ({data.busiest[1]} sent)",
+    def plural(count: int, word: str) -> str:
+        return f"{count} {word}{'' if count == 1 else 's'}"
+
+    def sent_and_rate(sent: int, rate: Optional[float]) -> str:
+        text = f"{sent} sent"
+        return text if rate is None else f"{text}, {rate:.0f}% same day"
+
+    # (heading, [sub-bullets]); titles are escaped so brackets in them print as-is.
+    sections: List[Tuple[str, List[str]]] = [
+        (
+            f"Since {data.first_day.strftime('%b %d, %Y')}: {plural(data.total, 'reminder')}",
+            [
+                f"About {data.per_month:.0f} a month",
+                f"About {data.per_day:.1f} a day",
+                f"Busiest day: {data.busiest[0].strftime('%a %b %d, %Y')} "
+                f"({data.busiest[1]} sent)",
+            ],
+        )
     ]
     if data.best_streak:
-        lines.append(
-            f"Same-day streak: {data.streak} day{'s' if data.streak != 1 else ''} "
-            f"(best {data.best_streak})"
+        sections.append(
+            (
+                "Same-day streak",
+                [
+                    f"Current: {plural(data.streak, 'day')}",
+                    f"Best: {plural(data.best_streak, 'day')}",
+                ],
+            )
         )
     if data.usual_archive_time and data.usual_delay is not None:
-        lines.append(
-            f"You usually archive around {data.usual_archive_time}, "
-            f"{_format_delay(data.usual_delay)} after a reminder arrives"
+        sections.append(
+            (
+                "When you archive",
+                [
+                    f"Usually around {data.usual_archive_time}",
+                    f"Usually {_format_delay(data.usual_delay)} after a reminder arrives",
+                ],
+            )
         )
     if data.top:
-        lines.append(
-            "Most frequent: "
-            + ", ".join(f"{title} ({sent}×, {_pct(rate)})" for title, sent, rate in data.top)
+        sections.append(
+            (
+                "Most frequent",
+                [f"{escape(title)}: {sent_and_rate(sent, rate)}" for title, sent, rate in data.top],
+            )
         )
     if data.left_late:
-        lines.append(
-            "Most often left past its day: "
-            + ", ".join(f"{title} ({rate:.0f}% same day)" for title, _, rate in data.left_late)
+        sections.append(
+            (
+                "Most often left past their day",
+                [
+                    f"{escape(title)}: {rate:.0f}% same day ({sent} sent)"
+                    for title, sent, rate in data.left_late
+                ],
+            )
         )
     if data.oldest_open:
         title, age = data.oldest_open
-        lines.append(
-            f"In your inbox now: {data.open_count} "
-            f"(oldest: {title}, {age} day{'s' if age != 1 else ''} old)"
+        sections.append(
+            (
+                f"In your inbox now: {data.open_count}",
+                [
+                    f"Oldest: {escape(title)} "
+                    + ("(sent today)" if age == 0 else f"({plural(age, 'day')} old)")
+                ],
+            )
         )
     else:
-        lines.append("In your inbox now: none")
+        sections.append(("In your inbox now: none", []))
 
-    console.print()
-    for line in lines:
-        console.print(f"• {line}")
+    for heading, items in sections:
+        console.print()
+        console.print(f"[bold]• {heading}[/bold]")
+        for item in items:
+            console.print(f"    ◦ {item}")
 
 
 class ReminderStats:

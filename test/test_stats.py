@@ -394,7 +394,9 @@ class ReminderStatsTests(unittest.TestCase):
         self.assertRegex(output, r"Thu Dec 10 \(so far\)\s*│\s*2\s*│\s*1\s*│\s*50%")
         self.assertRegex(output, r"Mon Nov 30\s*│\s*1\s*│\s*\?\s*│\s*\?")
         self.assertIn("By day of week", output)
-        self.assertIn("In your inbox now: 1 (oldest: Dishes, 0 days old)", output)
+        self.assertIn("In your inbox now: 1\n    ◦ Oldest: Dishes (sent today)", output)
+        self.assertIn("    ◦ Laundry: 1 sent, 100% same day", output)
+        self.assertIn("    ◦ Mop: 1 sent\n", output)
         self.assertNotIn("tracking started", output)
 
     def test_email_address_as_server_explains_setup(self):
@@ -439,6 +441,16 @@ class ReminderStatsTests(unittest.TestCase):
         runner, _, connected = self._runner(self._settings(), _FakeImap({}))
         self.assertFalse(runner.show(0))
         self.assertEqual(connected, [])
+
+
+class RenderInsightsTests(unittest.TestCase):
+    def test_titles_with_brackets_print_as_is(self):
+        store = store_of(entry("Call [mom]", at(3, 7), in_inbox=True))
+        console = Console(record=True, width=120)
+        stats.render_insights(console, insights(store, date(2026, 12, 4), PACIFIC))
+        output = console.export_text()
+        self.assertIn("Call [mom]: 1 sent, 0% same day", output)
+        self.assertIn("Oldest: Call [mom] (1 day old)", output)
 
 
 class RenderTests(unittest.TestCase):
