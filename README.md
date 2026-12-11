@@ -120,15 +120,15 @@ remind -m cabinet --config
 - When `update-checks` is `true` (the default), `remind --generate` checks PyPI for a newer RemindMail version. If one is available, you get a single email per release (subject like `🎉 RemindMail 4.0.0 Released`) with upgrade instructions. Set `"update-checks": false` to disable. RemindMail stores `last_notified_version` automatically so each version is only emailed once.
 
 ### Reminder Stats
-- `remind --stats` reads the mailbox your reminders are **sent to** (not the `email → from` account), so it needs its own IMAP login. Use an app password; it only needs read access.
-- add the properties below using `cabinet -e`:
+- `remind --stats` reads the mailbox your reminders are sent to over IMAP. By default it logs in with `email → imap_server`, `email → from` and `email → from_pw`, which works when reminders are sent to the same account they're sent from (an alias on your own domain, for example).
+- If reminders go to a different account, or you want different folders, add any of these using `cabinet -e`:
 ```json
 {
   "remindmail": {
     "stats": {
-      "imap_server": "imap.fastmail.com",
-      "username": "RemindersSentToThisEmailAddress",
-      "password": "AnAppPassword",
+      "imap_server": "imap.fastmail.com", # optional - default email → imap_server
+      "username": "ReceivingAccount", # optional - default email → from
+      "password": "AnAppPassword", # optional - default email → from_pw
       "port": 993, # optional - default 993
       "inbox_folder": "INBOX", # optional - default "INBOX"
       "archive_folder": "Archive", # optional - default "Archive"

@@ -219,13 +219,16 @@ class ReminderStats:
             self.console.print("[red]--stats needs a number of days of 1 or more.[/red]")
             return False
 
-        server = self._setting("imap_server")
-        username = self._setting("username")
-        password = self._setting("password")
-        if not (server and username and password):
+        # Most setups send reminders to the same account they're sent from,
+        # so the stats login defaults to the `email` login.
+        server = self._setting("imap_server") or self.cabinet.get("email", "imap_server")
+        username = self._setting("username") or self.cabinet.get("email", "from")
+        password = self._setting("password") or self.cabinet.get("email", "from_pw")
+        if not (server and username and password) or "@" in str(server):
             self.console.print(
-                "[yellow]Stats read the mailbox your reminders are sent to.[/yellow]\n"
-                "Add its IMAP login with `cabinet -e`:\n"
+                "[yellow]Stats read the mailbox your reminders are sent to over IMAP.[/yellow]\n"
+                "Set `email → imap_server` (e.g. imap.fastmail.com) with `cabinet -e`.\n"
+                "If reminders go to a different account than `email → from`, set\n"
                 '  remindmail → stats → "imap_server", "username", "password"\n'
                 "See README.md (Reminder Stats) for the optional folder settings."
             )

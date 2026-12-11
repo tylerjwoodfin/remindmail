@@ -164,6 +164,25 @@ class ReminderStatsTests(unittest.TestCase):
         runner = ReminderStats(_FakeCabinet(settings), console, connect=connect, today=TODAY)
         return runner, console, connected
 
+    def test_falls_back_to_email_login(self):
+        imap = _FakeImap({"INBOX": [("📌 Dishes", "Thu, 10 Dec 2026 12:00:00 -0600", SENDER)]})
+        settings = {
+            "email": {"imap_server": "imap.example.com", "from": SENDER, "from_pw": "pw"}
+        }
+        runner, _, connected = self._stats(settings, imap)
+
+        self.assertTrue(runner.show(1))
+        self.assertEqual(connected, [("imap.example.com", 993)])
+        self.assertEqual(imap.logged_in, (SENDER, "pw"))
+
+    def test_email_address_as_server_explains_setup(self):
+        settings = {"email": {"imap_server": "me@example.com", "from": SENDER, "from_pw": "pw"}}
+        runner, console, connected = self._stats(settings, _FakeImap({}))
+
+        self.assertFalse(runner.show(1))
+        self.assertEqual(connected, [])
+        self.assertIn("imap.fastmail.com", console.export_text())
+
     def test_missing_login_explains_setup(self):
         imap = _FakeImap({})
         runner, console, connected = self._stats({"remindmail": {}}, imap)
