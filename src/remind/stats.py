@@ -52,11 +52,20 @@ class DayStats:
     day: date
     sent: int
     completed: int
+    # Reminders sent this day that were archived before tracking started,
+    # so whether they were archived the same day is unknown.
+    unknown: int = 0
+
+    @property
+    def is_known(self) -> bool:
+        """Whether every reminder sent this day has a known archive time."""
+        return not self.unknown
 
     @property
     def percent(self) -> Optional[float]:
-        """Completed as a percentage of sent, or None when nothing was sent."""
-        if not self.sent:
+        """Completed as a percentage of sent, or None when nothing was sent
+        or some archive times are unknown."""
+        if not self.sent or not self.is_known:
             return None
         return 100 * self.completed / self.sent
 
@@ -187,13 +196,17 @@ def daily_stats(
     """
     sent: Dict[date, int] = {}
     completed: Dict[date, int] = {}
+    unknown: Dict[date, int] = {}
     for entry in store.get("reminders", {}).values():
-        if is_test(entry["title"]) or entry.get("archive_time_unknown"):
+        if is_test(entry["title"]):
             continue
         day = datetime.fromisoformat(entry["sent_at"]).astimezone(tz).date()
         if not start <= day <= end:
             continue
         sent[day] = sent.get(day, 0) + 1
+        if entry.get("archive_time_unknown"):
+            unknown[day] = unknown.get(day, 0) + 1
+            continue
         archived_at = entry.get("archived_at")
         if archived_at and datetime.fromisoformat(archived_at).astimezone(tz).date() == day:
             completed[day] = completed.get(day, 0) + 1
@@ -201,7 +214,9 @@ def daily_stats(
     days = []
     day = start
     while day <= end:
-        days.append(DayStats(day, sent.get(day, 0), completed.get(day, 0)))
+        days.append(
+            DayStats(day, sent.get(day, 0), completed.get(day, 0), unknown.get(day, 0))
+        )
         day += timedelta(days=1)
     return days
 
@@ -216,25 +231,38 @@ def render(console: Console, days: List[DayStats], today: Optional[date] = None)
     table.add_column("Sent", justify="right")
     table.add_column("Done", justify="right")
     table.add_column("%", justify="right")
-    table.add_column("█ done  ░ not done")
+    table.add_column("█ done  ░ not done  ▒ unknown")
 
     for item in days:
-        done = round(item.completed * scale)
-        undone = round(item.sent * scale) - done
-        bar = f"[green]{'█' * done}[/green][dim]{'░' * undone}[/dim]"
-        percent = "—" if item.percent is None else f"{item.percent:.0f}%"
         label = item.day.strftime("%a %b %d")
         if item.day == today:
             label += " (so far)"
-        table.add_row(label, str(item.sent), str(item.completed), percent, bar)
+        if item.is_known:
+            done = round(item.completed * scale)
+            undone = round(item.sent * scale) - done
+            bar = f"[green]{'█' * done}[/green][dim]{'░' * undone}[/dim]"
+            done_text = str(item.completed)
+            percent = "—" if item.percent is None else f"{item.percent:.0f}%"
+        else:
+            bar = f"[dim]{'▒' * round(item.sent * scale)}[/dim]"
+            done_text, percent = "?", "?"
+        table.add_row(label, str(item.sent), done_text, percent, bar)
 
-    total_sent = sum(d.sent for d in days)
-    total_done = sum(d.completed for d in days)
-    total_pct = f"{100 * total_done / total_sent:.0f}%" if total_sent else "—"
+    # Done and % only cover days where every archive time is known.
+    known = [d for d in days if d.is_known]
+    known_sent = sum(d.sent for d in known)
+    total_done = sum(d.completed for d in known)
+    total_pct = f"{100 * total_done / known_sent:.0f}%" if known_sent else "—"
     table.add_section()
-    table.add_row("Total", str(total_sent), str(total_done), total_pct, "")
+    done_text = str(total_done) if known_sent else "—"
+    table.add_row("Total", str(sum(d.sent for d in days)), done_text, total_pct, "")
 
     console.print(table)
+    if len(known) < len(days):
+        console.print(
+            "[dim]? = archived before tracking started, so the archive time is unknown. "
+            "The total % leaves those days out.[/dim]"
+        )
     if scale != 1:
         console.print(f"[dim]Each bar character is about {1 / scale:.1f} reminders.[/dim]")
 
@@ -281,9 +309,13 @@ class ReminderStats:
             json.dump(store, file, indent=2, ensure_ascii=False)
         os.replace(temp_path, path)
 
-    def sync(self) -> bool:
+    def sync(self, since: Optional[date] = None) -> bool:
         """
         Reads the mailbox and records when reminders were first seen archived.
+
+        Args:
+            since: Also read reminders sent on or after this day, so that
+                sent counts cover it even before tracking started.
 
         Returns:
             bool: False if settings are missing or the mailbox can't be read.
@@ -320,9 +352,10 @@ class ReminderStats:
         last_sync = store.get("last_sync")
         if last_sync:
             # A day earlier, so reminders sent just before the last sync are reread.
-            since = datetime.fromisoformat(last_sync).date() - timedelta(days=1)
+            start = datetime.fromisoformat(last_sync).date() - timedelta(days=1)
         else:
-            since = now.date() - timedelta(days=FIRST_SYNC_DAYS)
+            start = now.date() - timedelta(days=FIRST_SYNC_DAYS)
+        since = min(start, since) if since else start
 
         try:
             imap = self.connect(server, port)
@@ -361,25 +394,11 @@ class ReminderStats:
                 f"{self._setting('timezone')!r} (use a name like America/Chicago).[/red]"
             )
             return False
-        if not self.sync():
-            return False
-
-        store = self._load_store()
         today = self.now().astimezone(tz).date()
         start = today - timedelta(days=days - 1)
-        render(self.console, daily_stats(store, start, today, tz), today)
+        # A day earlier, since a day in `tz` can start the day before in server time.
+        if not self.sync(since=start - timedelta(days=1)):
+            return False
 
-        started = min(
-            (
-                datetime.fromisoformat(e["sent_at"]).astimezone(tz).date()
-                for e in store.get("reminders", {}).values()
-                if not e.get("archive_time_unknown")
-            ),
-            default=None,
-        )
-        if started is None or started > start:
-            self.console.print(
-                "[dim]Archive times are recorded from the first sync on, so earlier "
-                "days have no data. Schedule `remind --stats-sync` to keep them accurate.[/dim]"
-            )
+        render(self.console, daily_stats(self._load_store(), start, today, tz), today)
         return True

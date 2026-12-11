@@ -161,12 +161,22 @@ class DailyStatsTests(unittest.TestCase):
             days,
             [
                 DayStats(date(2026, 12, 8), 0, 0),
-                DayStats(date(2026, 12, 9), 3, 1),
+                DayStats(date(2026, 12, 9), 4, 1, unknown=1),
                 DayStats(date(2026, 12, 10), 0, 0),
             ],
         )
-        self.assertAlmostEqual(days[1].percent, 100 / 3)
+        self.assertIsNone(days[1].percent)  # one archive time is unknown
         self.assertIsNone(days[0].percent)
+
+    def test_percent_when_every_archive_time_is_known(self):
+        store = self._store(
+            [
+                ("Laundry", at(9, 7), at(9, 21), False),
+                ("Dishes", at(9, 7), None, False),
+            ]
+        )
+        days = daily_stats(store, date(2026, 12, 9), date(2026, 12, 9))
+        self.assertEqual(days[0].percent, 50)
 
     def test_days_follow_the_given_timezone(self):
         # 11:30pm Central archived at 12:30am Central is the next day there,
@@ -290,6 +300,25 @@ class ReminderStatsTests(unittest.TestCase):
         output = console.export_text()
         self.assertIn("Thu Dec 10 (so far)", output)
         self.assertIn("50%", output)
+
+    def test_show_counts_sent_before_tracking_started(self):
+        mail = {
+            "INBOX": [],
+            "Archive": [
+                ("<1@x>", "📌 Dishes", "Mon, 30 Nov 2026 07:05:00 -0800", SENDER),
+                ("<2@x>", "📌 Laundry", "Mon, 30 Nov 2026 07:05:00 -0800", SENDER),
+            ],
+        }
+        imap = _FakeImap(mail)
+        runner, console, _ = self._runner(self._settings(), imap)
+
+        self.assertTrue(runner.show(30))
+
+        # Reads back to the day before the first day shown.
+        self.assertEqual(imap.searches[0][:2], ("SINCE", "10-Nov-2026"))
+        output = console.export_text()
+        self.assertRegex(output, r"Mon Nov 30\s*│\s*2\s*│\s*\?\s*│\s*\?")
+        self.assertIn("archived before tracking started", output)
 
     def test_email_address_as_server_explains_setup(self):
         runner, console, connected = self._runner(
