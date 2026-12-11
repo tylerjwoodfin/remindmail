@@ -3,29 +3,39 @@ import json
 import os
 import tempfile
 import unittest
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta
 from email.header import Header
+from zoneinfo import ZoneInfo
 
 from rich.console import Console
 
 from remind import stats
 from remind.stats import (
+    ARCHIVE,
+    DONE,
+    INBOX,
+    LATE,
+    OPEN,
+    TRASH,
+    UNKNOWN,
     DayStats,
     MailboxReminder,
     ReminderStats,
     daily_stats,
     fetch_reminders,
+    insights,
+    outcome,
     title_from_subject,
     update_store,
 )
 
-CENTRAL = timezone(timedelta(hours=-6))
+PACIFIC = ZoneInfo("America/Los_Angeles")
 SENDER = "reminders@example.com"
 
 
-def at(day: int, hour: int, minute: int = 0) -> datetime:
-    """A time on 2026-12-<day>, in the local timezone."""
-    return datetime(2026, 12, day, hour, minute, tzinfo=CENTRAL).astimezone()
+def at(day: int, hour: int, minute: int = 0, month: int = 12) -> datetime:
+    """A Pacific time in 2026."""
+    return datetime(2026, month, day, hour, minute, tzinfo=PACIFIC)
 
 
 def _headers(message_id: str, subject: str, sent: str) -> bytes:
@@ -58,7 +68,7 @@ class _FakeImap:
         return "OK", [str(len(self.folders[name])).encode()]
 
     def search(self, charset, *criteria):
-        self.searches.append(criteria)
+        self.searches.append((self.selected,) + criteria)
         sender = None
         if "FROM" in criteria:
             sender = criteria[criteria.index("FROM") + 1].strip('"')
@@ -94,8 +104,23 @@ class _FakeCabinet:
         return value
 
 
-def reminder(message_id, title, sent_at, is_archived):
-    return MailboxReminder(message_id, title, sent_at, is_archived)
+def entry(title, sent_at, archived_at=None, tracked=True, in_inbox=False):
+    return {
+        "title": title,
+        "sent_at": sent_at.isoformat(),
+        "archived_at": archived_at.isoformat() if archived_at else None,
+        "tracked_before_archive": tracked,
+        "in_inbox": in_inbox,
+    }
+
+
+def store_of(*entries, since=None):
+    store = {"reminders": {str(i): e for i, e in enumerate(entries)}}
+    store["tracking_since"] = (since or at(1, 0, month=11)).isoformat()
+    return store
+
+
+START = date(2026, 11, 1)
 
 
 class TitleFromSubjectTests(unittest.TestCase):
@@ -109,99 +134,145 @@ class TitleFromSubjectTests(unittest.TestCase):
 
 class UpdateStoreTests(unittest.TestCase):
     def test_records_first_time_seen_archived(self):
-        store = update_store({}, [reminder("a", "Dishes", at(9, 7), False)], at(9, 8))
-        store = update_store(store, [reminder("a", "Dishes", at(9, 7), True)], at(9, 9))
-        store = update_store(store, [reminder("a", "Dishes", at(9, 7), True)], at(9, 10))
+        store = update_store({}, [MailboxReminder("a", "Dishes", at(9, 7), INBOX)], at(9, 8))
+        store = update_store(store, [MailboxReminder("a", "Dishes", at(9, 7), ARCHIVE)], at(9, 9))
+        store = update_store(store, [MailboxReminder("a", "Dishes", at(9, 7), ARCHIVE)], at(9, 10))
 
-        self.assertEqual(store["reminders"]["a"]["archived_at"], at(9, 9).isoformat())
+        saved = store["reminders"]["a"]
+        self.assertEqual(saved["archived_at"], at(9, 9).isoformat())
+        self.assertTrue(saved["tracked_before_archive"])
+        self.assertFalse(saved["in_inbox"])
         self.assertEqual(store["last_sync"], at(9, 10).isoformat())
 
-    def test_already_archived_on_first_sync_is_unknown(self):
-        store = update_store({}, [reminder("a", "Dishes", at(9, 7), True)], at(9, 8))
+    def test_already_archived_on_first_sync_is_untracked(self):
+        store = update_store({}, [MailboxReminder("a", "Dishes", at(9, 7), ARCHIVE)], at(9, 8))
 
-        entry = store["reminders"]["a"]
-        self.assertTrue(entry["archive_time_unknown"])
-        self.assertIsNone(entry["archived_at"])
+        saved = store["reminders"]["a"]
+        self.assertFalse(saved["tracked_before_archive"])
+        self.assertEqual(saved["archived_at"], at(9, 8).isoformat())
 
-    def test_sent_and_archived_between_syncs_uses_sync_time(self):
+    def test_sent_after_last_sync_is_tracked(self):
         store = update_store({}, [], at(9, 6))
-        store = update_store(store, [reminder("a", "Dishes", at(9, 7), True)], at(9, 8))
+        store = update_store(store, [MailboxReminder("a", "Dishes", at(9, 7), ARCHIVE)], at(9, 8))
+        self.assertTrue(store["reminders"]["a"]["tracked_before_archive"])
 
-        entry = store["reminders"]["a"]
-        self.assertFalse(entry["archive_time_unknown"])
-        self.assertEqual(entry["archived_at"], at(9, 8).isoformat())
+    def test_in_inbox_follows_the_latest_sync(self):
+        store = update_store({}, [MailboxReminder("a", "Dishes", at(9, 7), INBOX)], at(9, 8))
+        self.assertTrue(store["reminders"]["a"]["in_inbox"])
+        store = update_store(store, [MailboxReminder("a", "Dishes", at(9, 7), TRASH)], at(9, 9))
+        self.assertFalse(store["reminders"]["a"]["in_inbox"])
+        self.assertIsNone(store["reminders"]["a"]["archived_at"])
+
+
+class OutcomeTests(unittest.TestCase):
+    def test_outcomes(self):
+        self.assertEqual(outcome(entry("a", at(9, 7), at(9, 21)), START, PACIFIC), DONE)
+        self.assertEqual(outcome(entry("a", at(9, 7), at(10, 8)), START, PACIFIC), LATE)
+        self.assertEqual(outcome(entry("a", at(9, 7)), START, PACIFIC), OPEN)
+
+    def test_sent_before_tracking_started_is_unknown(self):
+        start = date(2026, 12, 10)
+        self.assertEqual(outcome(entry("a", at(9, 7), at(10, 17)), start, PACIFIC), UNKNOWN)
+        self.assertEqual(outcome(entry("a", at(9, 7)), start, PACIFIC), UNKNOWN)
+        self.assertEqual(outcome(entry("a", at(9, 7)), None, PACIFIC), UNKNOWN)
+
+    def test_first_seen_archived_on_the_first_day_is_done(self):
+        start = date(2026, 12, 10)
+        self.assertEqual(
+            outcome(entry("a", at(10, 7), at(10, 17), tracked=False), start, PACIFIC), DONE
+        )
+
+    def test_days_follow_the_given_timezone(self):
+        # 8:30pm Pacific archived at 9:30pm Pacific is the same day here,
+        # but the next day in Eastern time.
+        late = entry("a", at(9, 20, 30), at(9, 21, 30))
+        self.assertEqual(outcome(late, START, PACIFIC), DONE)
+        self.assertEqual(outcome(late, START, ZoneInfo("America/New_York")), LATE)
 
 
 class DailyStatsTests(unittest.TestCase):
-    def _store(self, entries):
-        store = {"reminders": {}}
-        for i, (title, sent_at, archived_at, unknown) in enumerate(entries):
-            store["reminders"][str(i)] = {
-                "title": title,
-                "sent_at": sent_at.isoformat(),
-                "archived_at": archived_at.isoformat() if archived_at else None,
-                "archive_time_unknown": unknown,
-            }
-        return store
-
-    def test_only_same_day_archiving_counts(self):
-        store = self._store(
-            [
-                ("Laundry", at(9, 7), at(9, 21), False),  # same day
-                ("Dishes", at(9, 7), at(10, 8), False),  # next day
-                ("Mop", at(9, 7), None, False),  # never
-                ("test", at(9, 7), at(9, 8), False),  # a test
-                ("Old", at(9, 7), None, True),  # archived before tracking
-            ]
+    def test_counts_per_day(self):
+        store = store_of(
+            entry("Laundry", at(9, 7), at(9, 21)),
+            entry("Dishes", at(9, 7), at(10, 8)),
+            entry("Mop", at(9, 7)),
+            entry("test", at(9, 7), at(9, 8)),
+            entry("Old", at(8, 7), at(10, 8), tracked=False),
+            since=at(9, 0),
         )
 
-        days = daily_stats(store, date(2026, 12, 8), date(2026, 12, 10))
+        days = daily_stats(store, date(2026, 12, 8), date(2026, 12, 10), PACIFIC)
 
         self.assertEqual(
             days,
             [
-                DayStats(date(2026, 12, 8), 0, 0),
-                DayStats(date(2026, 12, 9), 4, 1, unknown=1),
+                DayStats(date(2026, 12, 8), 1, 0, unknown=1),
+                DayStats(date(2026, 12, 9), 3, 1),
                 DayStats(date(2026, 12, 10), 0, 0),
             ],
         )
-        self.assertIsNone(days[1].percent)  # one archive time is unknown
         self.assertIsNone(days[0].percent)
-
-    def test_percent_when_every_archive_time_is_known(self):
-        store = self._store(
-            [
-                ("Laundry", at(9, 7), at(9, 21), False),
-                ("Dishes", at(9, 7), None, False),
-            ]
-        )
-        days = daily_stats(store, date(2026, 12, 9), date(2026, 12, 9))
-        self.assertEqual(days[0].percent, 50)
-
-    def test_days_follow_the_given_timezone(self):
-        # 11:30pm Central archived at 12:30am Central is the next day there,
-        # but the same day in Pacific time.
-        store = self._store([("Laundry", at(9, 23, 30), at(10, 0, 30), False)])
-        central = stats.ZoneInfo("America/Chicago")
-        pacific = stats.ZoneInfo("America/Los_Angeles")
-
-        self.assertEqual(
-            daily_stats(store, date(2026, 12, 9), date(2026, 12, 9), central),
-            [DayStats(date(2026, 12, 9), 1, 0)],
-        )
-        self.assertEqual(
-            daily_stats(store, date(2026, 12, 9), date(2026, 12, 9), pacific),
-            [DayStats(date(2026, 12, 9), 1, 1)],
-        )
+        self.assertAlmostEqual(days[1].percent, 100 / 3)
 
     def test_a_title_that_only_contains_test_still_counts(self):
-        store = self._store([("Test the smoke alarm", at(10, 7), at(10, 9), False)])
-        days = daily_stats(store, date(2026, 12, 10), date(2026, 12, 10))
+        store = store_of(entry("Test the smoke alarm", at(10, 7), at(10, 9)))
+        days = daily_stats(store, date(2026, 12, 10), date(2026, 12, 10), PACIFIC)
         self.assertEqual(days, [DayStats(date(2026, 12, 10), 1, 1)])
 
 
+class InsightsTests(unittest.TestCase):
+    def test_insights(self):
+        store = store_of(
+            # Mon Nov 30: both done
+            entry("Dishes", at(30, 7, month=11), at(30, 9, month=11)),
+            entry("Laundry", at(30, 7, month=11), at(30, 9, month=11)),
+            # Tue Dec 1: both done
+            entry("Dishes", at(1, 7), at(1, 9)),
+            entry("Laundry", at(1, 7), at(1, 9)),
+            # Wed Dec 2: two late
+            entry("Dishes", at(2, 7), at(2, 9)),
+            entry("Laundry", at(2, 7), at(3, 9)),
+            entry("Mop", at(2, 7), at(3, 9)),
+            # Thu Dec 3: done
+            entry("Dishes", at(3, 7), at(3, 9)),
+            entry("Laundry", at(3, 7), at(3, 9)),
+            # Fri Dec 4 (today): one done, one open
+            entry("Laundry", at(4, 7), at(4, 9)),
+            entry("Mop", at(4, 7), in_inbox=True),
+            entry("test", at(4, 7), in_inbox=True),
+            # Before tracking started: counted as sent, left out of rates.
+            entry("Mop", at(29, 7, month=11), in_inbox=True),
+            since=at(30, 0, month=11),
+        )
+
+        data = insights(store, date(2026, 12, 4), PACIFIC)
+
+        self.assertEqual(data.first_day, date(2026, 11, 29))
+        self.assertEqual(data.total, 12)
+        self.assertAlmostEqual(data.per_day, 12 / 6)
+        self.assertEqual(data.months[0], ("2026-11", 3, 100.0))
+        self.assertEqual(data.months[1][:2], ("2026-12", 9))
+        self.assertAlmostEqual(data.months[1][2], 6 / 9 * 100)
+        self.assertEqual(data.weekdays[0], ("Monday", 2.0, 100.0))
+        self.assertEqual(data.weekdays[2][:2], ("Wednesday", 3.0))
+        self.assertEqual(data.weekdays[5], ("Saturday", 0.0, None))
+        self.assertEqual(data.weekdays[6], ("Sunday", 1.0, None))
+        self.assertEqual(data.busiest, (date(2026, 12, 2), 3))
+        # Thu done; Fri (today) isn't finished, so it doesn't break the streak.
+        self.assertEqual((data.streak, data.best_streak), (1, 2))
+        # Median of 9:00 AM archives (and two the next day at 9:00 AM).
+        self.assertEqual(data.usual_archive_time, "9:00 AM")
+        self.assertEqual(data.usual_delay, timedelta(hours=2))
+        self.assertEqual(data.top[0], ("Laundry", 5, 80.0))
+        self.assertEqual(data.left_late, [("Laundry", 5, 80.0)])
+        self.assertEqual((data.open_count, data.oldest_open), (2, ("Mop", 5)))
+
+    def test_nothing_tracked(self):
+        self.assertIsNone(insights({}, date(2026, 12, 4), PACIFIC))
+
+
 class FetchRemindersTests(unittest.TestCase):
-    def test_reads_archive_inbox_and_trash(self):
+    def test_reads_reminders_from_the_sender(self):
         imap = _FakeImap(
             {
                 "INBOX": [
@@ -217,17 +288,17 @@ class FetchRemindersTests(unittest.TestCase):
 
         found = fetch_reminders(
             imap,
-            {"INBOX": False, "Archive": True, "Trash": False},
+            {"INBOX": INBOX, "Archive": ARCHIVE, "Trash": TRASH},
             date(2026, 12, 1),
             "📌 ",
             SENDER,
         )
 
         self.assertEqual(
-            sorted((r.message_id, r.title, r.is_archived) for r in found),
-            [("<1@x>", "Dishes", False), ("<4@x>", "Laundry", True)],
+            sorted((r.message_id, r.title, r.folder) for r in found),
+            [("<1@x>", "Dishes", INBOX), ("<4@x>", "Laundry", ARCHIVE)],
         )
-        self.assertIn(("SINCE", "01-Dec-2026", "FROM", f'"{SENDER}"'), imap.searches)
+        self.assertIn(("INBOX", "SINCE", "01-Dec-2026", "FROM", f'"{SENDER}"'), imap.searches)
 
 
 class ReminderStatsTests(unittest.TestCase):
@@ -239,12 +310,12 @@ class ReminderStatsTests(unittest.TestCase):
 
     def _settings(self, **email):
         return {
-            "remindmail": {"stats": {"file": self.store_path}},
+            "remindmail": {"stats": {"file": self.store_path, "timezone": "America/Los_Angeles"}},
             "email": {"imap_server": "imap.example.com", "from": SENDER, "from_pw": "pw", **email},
         }
 
     def _runner(self, settings, imap):
-        console = Console(record=True, width=120)
+        console = Console(record=True, width=160)
         connected = []
 
         def connect(server, port):
@@ -256,9 +327,12 @@ class ReminderStatsTests(unittest.TestCase):
         )
         return runner, console, connected
 
-    def test_sync_logs_in_with_email_login_and_saves(self):
+    def test_first_sync_reads_everything_and_saves(self):
         imap = _FakeImap(
-            {"INBOX": [("<1@x>", "📌 Dishes", "Thu, 10 Dec 2026 07:05:00 -0600", SENDER)]}
+            {
+                "INBOX": [("<1@x>", "📌 Dishes", "Thu, 10 Dec 2026 07:05:00 -0800", SENDER)],
+                "Archive": [],
+            }
         )
         runner, _, connected = self._runner(self._settings(), imap)
 
@@ -270,55 +344,39 @@ class ReminderStatsTests(unittest.TestCase):
         with open(self.store_path, encoding="utf-8") as file:
             saved = json.load(file)
         self.assertIn("<1@x>", saved["reminders"])
-        self.assertIn(("SINCE", "26-Nov-2026", "FROM", f'"{SENDER}"'), imap.searches)
+        self.assertIn(("Archive", "SINCE", "01-Jan-1970", "FROM", f'"{SENDER}"'), imap.searches)
 
-    def test_next_sync_starts_a_day_before_the_last(self):
-        imap = _FakeImap({"INBOX": []})
+    def test_later_syncs_read_the_whole_inbox_and_recent_archive(self):
+        imap = _FakeImap({"INBOX": [], "Archive": []})
         runner, _, _ = self._runner(self._settings(), imap)
         runner.sync()
         self.clock[0] = at(12, 8)
+        imap.searches.clear()
         runner.sync()
 
-        self.assertEqual(imap.searches[-1][:2], ("SINCE", "09-Dec-2026"))
+        self.assertEqual(
+            [s[:3] for s in imap.searches],
+            [("INBOX", "SINCE", "01-Jan-1970"), ("Archive", "SINCE", "09-Dec-2026")],
+        )
 
-    def test_show_counts_reminders_archived_after_tracking_started(self):
+    def test_reminders_archived_today_before_tracking_count_as_done(self):
         mail = {
-            "INBOX": [
-                ("<1@x>", "📌 Dishes", "Thu, 10 Dec 2026 07:05:00 -0600", SENDER),
-                ("<2@x>", "📌 Laundry", "Thu, 10 Dec 2026 07:05:00 -0600", SENDER),
-            ],
-            "Archive": [],
-        }
-        imap = _FakeImap(mail)
-        runner, console, _ = self._runner(self._settings(), imap)
-        runner.sync()
-
-        mail["Archive"].append(mail["INBOX"].pop())
-        self.clock[0] = at(10, 12)
-        self.assertTrue(runner.show(3))
-
-        output = console.export_text()
-        self.assertIn("Thu Dec 10 (so far)", output)
-        self.assertIn("50%", output)
-
-    def test_show_counts_sent_before_tracking_started(self):
-        mail = {
-            "INBOX": [],
+            "INBOX": [("<1@x>", "📌 Dishes", "Thu, 10 Dec 2026 07:05:00 -0800", SENDER)],
             "Archive": [
-                ("<1@x>", "📌 Dishes", "Mon, 30 Nov 2026 07:05:00 -0800", SENDER),
-                ("<2@x>", "📌 Laundry", "Mon, 30 Nov 2026 07:05:00 -0800", SENDER),
+                ("<2@x>", "📌 Laundry", "Thu, 10 Dec 2026 07:05:00 -0800", SENDER),
+                ("<3@x>", "📌 Mop", "Mon, 30 Nov 2026 07:05:00 -0800", SENDER),
             ],
         }
-        imap = _FakeImap(mail)
-        runner, console, _ = self._runner(self._settings(), imap)
+        runner, console, _ = self._runner(self._settings(), _FakeImap(mail))
 
         self.assertTrue(runner.show(30))
 
-        # Reads back to the day before the first day shown.
-        self.assertEqual(imap.searches[0][:2], ("SINCE", "10-Nov-2026"))
         output = console.export_text()
-        self.assertRegex(output, r"Mon Nov 30\s*│\s*2\s*│\s*\?\s*│\s*\?")
-        self.assertIn("archived before tracking started", output)
+        self.assertRegex(output, r"Thu Dec 10 \(so far\)\s*│\s*2\s*│\s*1\s*│\s*50%")
+        self.assertRegex(output, r"Mon Nov 30\s*│\s*1\s*│\s*\?\s*│\s*\?")
+        self.assertIn("By day of week", output)
+        self.assertIn("In your inbox now: 1 (oldest: Dishes, 0 days old)", output)
+        self.assertNotIn("tracking started", output)
 
     def test_email_address_as_server_explains_setup(self):
         runner, console, connected = self._runner(
